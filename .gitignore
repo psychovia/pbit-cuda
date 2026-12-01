@@ -14,5 +14,8 @@ results/
 *.log
 *.bin
 
+# PDFs placed in the repository root
+/*.pdf
+
 # Windows download metadata
 *Zone.Identifier

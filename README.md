@@ -288,37 +288,59 @@ for exact commands, color/launch selection, metric meanings, replay checks, WSL 
 The original A/B timing CSVs are unchanged.
 
 
-### Choosing CUDA launch parameters by minimum waves
+### Choosing CUDA launch parameters by predicted sweep time
 
-`pbit_wave_benchmark` reuses the execution benchmark's graph input, CPU coloring and simulation
-flow. By default it uses the actual color class sizes `n_c` to search for one `B` (block size)
-and `p` (threads/spin) shared across the whole sweep.
+`pbit_wave_benchmark` searches for one block size `B` and one threads-per-spin
+setting `p` for the whole sweep. It defaults to `--selection time`.
 
 ```bash
 make wave-benchmark
 ./executable/pbit_wave_benchmark --data executable/graph_10000.bin \
-  --n 10000 --sweeps 100 --history off
+  --n 10000 --layout csr --sweeps 100 --history off --selection time
 ```
 
-Following equations (1)–(3) in [pbit_cuda.pdf](pbit_cuda.pdf), each color class needs
-`G_c = ceil(n_c / (B/p))` blocks and `W_c = ceil(G_c / (S*R))` waves. `S` is the GPU's SM
-count, and `R` is the number of blocks of that kernel, at that block size, that can be resident
-on each SM at once, queried via the CUDA occupancy API.
+The timing model sums `max(T_mem, T_SM) + W * t_tail / R + t_sync` over
+the color groups, following equation (11) in [the revised model](pbit_cuda%20%281%29.pdf).
+The model uses the average number of stored couplings for each color, includes
+sparse indices, and queries CUDA for the resident block count `R` of each
+candidate kernel. Spin-state reads are assumed to hit cache. CSR's read speedup
+is capped by the mean row width. ELL uses a unit read speedup because slots of
+one row are strided in memory.
 
-The search covers `p = 1, 2, 4, …, 1024`. With `--whole-warps-only on`, only 1, 2, 4, 8, 16, 32
-warps/spin are searched. Above one warp, the kernel sums per-warp partial sums in shared memory,
-and the model's tie-breaking extrapolates `1/p`. Auto-searched block sizes are powers of 2, must
-satisfy `B % p == 0` and allow at least one resident block. When `--threads B` is given manually,
-other block sizes that satisfy CUDA limits and the divisibility condition can also be used.
-First `sum(W_c)` is minimized. Ties are broken by minimizing
-`sum(min(n_c, ceil(G_c/S)*(B/p)) / p)` per equations (5)–(6), then by preferring the smaller `B`.
-These are model predictions; the actual sweep time is `time_per_sweep_ms` in the output.
+The timing search covers `p = 1, 2, 4, 8, 16, 32`, within the model's single-warp
+scope. Use `--threads B` or `--threads-per-spin p` to fix either dimension.
+Explicit multiwarp configurations are accepted with the modeled read speedup
+capped at 32. With automatic `p`, `--whole-warps-only on` restricts the timing
+model to `p=32`. Automatic block sizes are powers of two and divisible by `p`.
 
-The output JSON includes `block_size`, `threads_per_spin`, `sm_count`, `resident_blocks_per_sm`,
-`waves_per_sweep`, and `color_launches` in execution order (spins, blocks and waves for each
-color class). Use `--threads B` or `--threads-per-spin p` to fix one of them while the other is
-still searched automatically.
+Use `--selection waves` to reproduce the legacy minimum-wave search. It supports
+automatic `p` through 1024. It breaks ties by smaller estimated busiest-SM load
+and then smaller block size. Both modes report `waves_per_sweep` and the chosen
+configuration. Time mode also reports `predicted_sweep_us`. Use
+`time_per_sweep_ms` for the measured result.
 
-Running `scripts/benchmark_execution.py --experiment A1 --auto-threads
---threads-per-spin 0 --executable executable/pbit_wave_benchmark` writes the automatic
-configuration and predicted wave count within the whole-warp range to CSV.
+The uncalibrated defaults are `--model-rho 1e9` couplings/s per SM at `p=1`,
+`--model-bandwidth-efficiency 0.8`, `--model-tail-us 0.2`, and
+`--model-sync-us 0`. The synchronization term is constant across candidates
+for a fixed coloring. The Python runner accepts `--selection time|waves` with
+`--auto-threads` and records the scoring rule, predicted time when available,
+and wave count in CSV.
+
+### Sparse coupling layouts
+
+Both runtime benchmarks accept `--layout dense|csr|ell` (`ellpack` is an alias for
+`ell`). The default is `dense`. Use the same input `.bin` for every layout. The
+benchmark colors the original graph, then packs the nonzero couplings on the
+CPU before uploading them. JSON includes `layout` and `packing_ms`. Packing
+is outside `time_per_sweep_ms`.
+
+```bash
+make execution-benchmark
+./executable/pbit_execution_benchmark --data executable/graph_10000.bin \
+  --n 10000 --layout csr --threads 128 --threads-per-spin 1 --sweeps 100 --history off
+```
+
+Use `--layout ell` to try fixed-width, slot-major ELLPACK with the same settings.
+The execution benchmark supports 1, 2, 4, 8, 16, or 32 threads per spin.
+`scripts/benchmark_execution.py` also accepts `--layout` and records it in CSV
+when specified.

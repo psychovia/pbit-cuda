@@ -1,27 +1,22 @@
 // Automatic choice of threads per spin (p) and threads per block (B):
-// minimize the number of waves per sweep, following pbit_cuda.pdf.
+// minimize the predicted sweep time, or use the legacy wave count.
 #pragma once
 #include <algorithm>
 #include <cstdio>
 #include <vector>
-#include "pbit_kernels.cuh"
+#include "pbit_simulation.cuh"
 
-// Every update kernel has the same signature, so one pointer type covers all of them.
-using UpdateKernel = void (*)(int*, const float*, const float*, RngState*,
-                              const int*, int, int, float);
-
-UpdateKernel get_update_kernel(int threads_per_spin) {
-    if (threads_per_spin == 1) return update_pbit_execution<1>;
-    if (threads_per_spin == 2) return update_pbit_execution<2>;
-    if (threads_per_spin == 4) return update_pbit_execution<4>;
-    if (threads_per_spin == 8) return update_pbit_execution<8>;
-    if (threads_per_spin == 16) return update_pbit_execution<16>;
-    if (threads_per_spin == 32) return update_pbit_execution<32>;
-    if (threads_per_spin == 64) return update_pbit_multiwarp<64>;
-    if (threads_per_spin == 128) return update_pbit_multiwarp<128>;
-    if (threads_per_spin == 256) return update_pbit_multiwarp<256>;
-    if (threads_per_spin == 512) return update_pbit_multiwarp<512>;
-    return update_pbit_multiwarp<1024>;
+template<CouplingLayout layout>
+UpdateKernel get_update_kernel(int p) {
+    if (p <= 32) return get_single_warp_kernel<layout>(p);
+    switch (p) {
+        case 64: return update_pbit_multiwarp<64, 0, layout>;
+        case 128: return update_pbit_multiwarp<128, 0, layout>;
+        case 256: return update_pbit_multiwarp<256, 0, layout>;
+        case 512: return update_pbit_multiwarp<512, 0, layout>;
+        case 1024: return update_pbit_multiwarp<1024, 0, layout>;
+        default: return nullptr;
+    }
 }
 
 struct LaunchConfig {
@@ -30,8 +25,9 @@ struct LaunchConfig {
     int threads_per_spin = 0;        // p: threads per spin
     int sm_count = 0;                // S: number of SMs
     int resident_blocks_per_sm = 0;  // R: blocks one SM can hold at once
-    long long waves_per_sweep = 0;   // sum_c W_c, the quantity we minimize
-    double sm_time = 0.0;            // sum_c n_SM / p, tie-break only (Eq. (6) without d/rho)
+    long long waves_per_sweep = 0;   // sum_c W_c
+    double sm_time = 0.0;           // Legacy tie-break: sum_c n_SM / p.
+    double predicted_sweep_us = 0.0;
 };
 
 int ceil_div(long long n, long long d) {
@@ -48,43 +44,103 @@ int color_waves(const LaunchConfig& config, int n_blocks) {
     return ceil_div(n_blocks, config.sm_count * config.resident_blocks_per_sm);
 }
 
-void launch_update(const LaunchConfig& config, int* m, const float* J, const float* h,
-                   RngState* states, const int* nodes, int count, int n,
-                   float beta, cudaStream_t stream) {
-    int blocks = color_blocks(config, count);
-    config.kernel<<<blocks, config.threads, 0, stream>>>(m, J, h, states, nodes, count, n, beta);
+// Total nonzeros per color, counted from the packed representation.
+std::vector<double> color_mean_degrees(const std::vector<std::vector<int>>& color_nodes,
+                                       const HostGraph& graph, CouplingLayout layout) {
+    const auto& sparse = graph.sparse;
+    int n = static_cast<int>(graph.m.size());
+    std::vector<double> degrees;
+    degrees.reserve(color_nodes.size());
+    for (const auto& nodes : color_nodes) {
+        size_t count = 0;
+        if (layout == CouplingLayout::CSR) {
+            for (int i : nodes) count += sparse.row_offsets[i + 1] - sparse.row_offsets[i];
+        } else if (layout == CouplingLayout::ELL) {
+            for (int i : nodes) {
+                for (int slot = 0; slot < sparse.ell_width; ++slot) {
+                    if (sparse.columns[size_t(slot) * n + i] < 0) break;
+                    ++count;
+                }
+            }
+        } else {
+            count = size_t(n) * nodes.size();
+        }
+        degrees.push_back(nodes.empty() ? 0.0 : double(count) / nodes.size());
+    }
+    return degrees;
 }
 
-// Try every (p, B) pair and keep the one with the fewest waves per sweep (pbit_cuda.pdf).
-// Ties: smaller busiest-SM time (Eqs. (5)-(6)), then smaller B.
+// Eq. (11), in microseconds. Spin-state reads are assumed to hit cache.
+double predict_color_us(const BenchmarkOptions& opt, double bandwidth, int ell_width,
+                        int n_spins, int n_sm, double degree, int p, int waves, int resident) {
+    double bytes_per_spin = degree * sizeof(float) + sizeof(float) + sizeof(int);
+    if (opt.layout != CouplingLayout::Dense) bytes_per_spin += degree * sizeof(int);
+    if (opt.layout == CouplingLayout::CSR) bytes_per_spin += 2 * sizeof(size_t);
+    if (opt.layout == CouplingLayout::ELL) {
+        // Each lane can inspect one padding index before it stops.
+        bytes_per_spin += std::min(double(p), ell_width - degree) * sizeof(int);
+    }
+
+    // The paper's p-fold gain assumes contiguous reads within a row. Cap it
+    // at the useful row width for CSR. ELL's slots are strided within a row.
+    double read_speedup = opt.layout == CouplingLayout::ELL ? 1.0
+        : std::min(double(std::min(p, 32)), std::max(1.0, degree));
+    double mem_us = 1e6 * n_spins * bytes_per_spin / bandwidth;
+    double sm_us = 1e6 * n_sm * degree / (read_speedup * opt.model_rho);
+    return std::max(mem_us, sm_us) + waves * opt.model_tail_us / resident + opt.model_sync_us;
+}
+
 LaunchConfig choose_launch(const std::vector<std::vector<int>>& color_nodes,
-                           int fixed_threads, int fixed_threads_per_spin,
-                           bool whole_warps_only) {
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
+                           const HostGraph& graph, const BenchmarkOptions& opt) {
+    bool use_time = opt.selection == "time";
+    CouplingLayout layout = opt.layout;
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaGetDeviceProperties(&prop, device) != cudaSuccess) return {};
+
+    double bandwidth = 0.0;
+    std::vector<double> degrees;
+    if (use_time) {
+        int memory_clock_khz = 0;
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess ||
+            memory_clock_khz <= 0 || prop.memoryBusWidth <= 0) {
+            fprintf(stderr, "Cannot query GPU memory bandwidth for --selection time\n");
+            return {};
+        }
+        bandwidth = 2.0 * memory_clock_khz * 1000.0 * (prop.memoryBusWidth / 8.0)
+                    * opt.model_bandwidth_efficiency;
+        degrees = color_mean_degrees(color_nodes, graph, layout);
+    }
 
     LaunchConfig best;
-    for (int p = 1; p <= 1024; p *= 2) {
-        if (whole_warps_only && p < 32) continue;
-        if (fixed_threads_per_spin > 0 && p != fixed_threads_per_spin) continue;
+    // The timing derivation covers at most one warp. Explicit multiwarp
+    // requests still work, with the modeled read speedup capped at 32.
+    int max_p = use_time && opt.threads_per_spin == 0 ? 32 : 1024;
+    for (int p = 1; p <= max_p; p *= 2) {
+        if (opt.whole_warps_only == "on" && p < 32) continue;
+        if (opt.threads_per_spin > 0 && p != opt.threads_per_spin) continue;
 
-        UpdateKernel kernel = get_update_kernel(p);
-        cudaFuncAttributes attr;
-        cudaFuncGetAttributes(&attr, kernel);
+        UpdateKernel kernel;
+        if (layout == CouplingLayout::CSR) kernel = get_update_kernel<CouplingLayout::CSR>(p);
+        else if (layout == CouplingLayout::ELL) kernel = get_update_kernel<CouplingLayout::ELL>(p);
+        else kernel = get_update_kernel<CouplingLayout::Dense>(p);
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) continue;
         int max_threads = std::min(prop.maxThreadsPerBlock, attr.maxThreadsPerBlock);
 
         // auto mode searches powers of two; --threads tries just that one block size
         std::vector<int> block_sizes;
-        if (fixed_threads > 0) block_sizes.push_back(fixed_threads);
+        if (opt.threads > 0) block_sizes.push_back(opt.threads);
         else for (int B = p; B <= max_threads; B *= 2) block_sizes.push_back(B);
 
         for (int B : block_sizes) {
             if (B > max_threads || B % p != 0) continue;
 
             // Eq. (2): ask CUDA how many blocks of this kernel fit on one SM
-            int resident;
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, B, 0);
-            if (resident == 0) continue;
+            int resident = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, B, 0) != cudaSuccess ||
+                resident == 0) continue;
 
             LaunchConfig config;
             config.kernel = kernel;
@@ -93,21 +149,31 @@ LaunchConfig choose_launch(const std::vector<std::vector<int>>& color_nodes,
             config.sm_count = prop.multiProcessorCount;
             config.resident_blocks_per_sm = resident;
 
-            for (const auto& nodes : color_nodes) {
-                int n_spins = nodes.size();
+            for (size_t c = 0; c < color_nodes.size(); ++c) {
+                int n_spins = static_cast<int>(color_nodes[c].size());
+                if (n_spins == 0) continue;
                 int n_blocks = color_blocks(config, n_spins);
-                config.waves_per_sweep += color_waves(config, n_blocks);
+                int waves = color_waves(config, n_blocks);
+                config.waves_per_sweep += waves;
 
-                // Eq. (5): spins on the busiest SM; Eq. (6): its time is proportional to n_SM / p
+                // Eq. (6): spins assigned to the busiest SM in this color.
                 int n_sm = std::min(n_spins, ceil_div(n_blocks, config.sm_count) * (B / p));
                 config.sm_time += double(n_sm) / p;
+                if (use_time) {
+                    config.predicted_sweep_us += predict_color_us(opt, bandwidth, graph.sparse.ell_width,
+                                                                  n_spins, n_sm, degrees[c], p, waves, resident);
+                }
             }
 
-            bool better = !best.kernel
-                || config.waves_per_sweep < best.waves_per_sweep
-                || (config.waves_per_sweep == best.waves_per_sweep && config.sm_time < best.sm_time)
-                || (config.waves_per_sweep == best.waves_per_sweep && config.sm_time == best.sm_time
-                    && config.threads < best.threads);
+            bool better = !best.kernel;
+            if (best.kernel && use_time && config.predicted_sweep_us != best.predicted_sweep_us) {
+                better = config.predicted_sweep_us < best.predicted_sweep_us;
+            } else if (best.kernel) {
+                better = config.waves_per_sweep < best.waves_per_sweep
+                    || (config.waves_per_sweep == best.waves_per_sweep && config.sm_time < best.sm_time)
+                    || (config.waves_per_sweep == best.waves_per_sweep && config.sm_time == best.sm_time
+                        && config.threads < best.threads);
+            }
             if (better) best = config;
         }
     }
@@ -115,7 +181,12 @@ LaunchConfig choose_launch(const std::vector<std::vector<int>>& color_nodes,
 }
 
 void print_launch_json(const LaunchConfig& config,
-                       const std::vector<std::vector<int>>& color_nodes) {
+                       const std::vector<std::vector<int>>& color_nodes,
+                       const BenchmarkOptions& opt) {
+    printf(",\"selection\":\"%s\"", opt.selection.c_str());
+    if (opt.selection == "time") {
+        printf(",\"predicted_sweep_us\":%.9f", config.predicted_sweep_us);
+    }
     printf(",\"block_size\":%d,\"threads_per_spin\":%d,\"sm_count\":%d,"
            "\"resident_blocks_per_sm\":%d,\"waves_per_sweep\":%lld,"
            "\"color_launches\":[",

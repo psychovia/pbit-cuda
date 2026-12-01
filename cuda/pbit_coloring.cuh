@@ -61,9 +61,11 @@ std::vector<std::vector<int>> ordered_coloring(
     std::iota(order.begin(), order.end(), 0);
 
     if (method == "largest-first") {
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return adj[a].size() > adj[b].size();
-        });
+        // sort by degree, largest first; equal degrees keep the smaller index first
+        std::vector<std::pair<int, int>> by_degree(n);  // (-degree, vertex)
+        for (int v = 0; v < n; ++v) by_degree[v] = {-static_cast<int>(adj[v].size()), v};
+        std::sort(by_degree.begin(), by_degree.end());
+        for (int k = 0; k < n; ++k) order[k] = by_degree[k].second;
     } else if (method == "random") {
         std::mt19937_64 rng(seed);
         std::shuffle(order.begin(), order.end(), rng);

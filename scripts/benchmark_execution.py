@@ -50,6 +50,8 @@ def main():
     block_sizes.add_argument('--threads', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     block_sizes.add_argument('--auto-threads', action='store_true',
                             help='A1 with a wave benchmark executable that selects its block size')
+    p.add_argument('--selection', choices=['time', 'waves'],
+                   help='Auto-thread scoring rule (default: time)')
     p.add_argument('--rng-threads', type=int, default=128)
     p.add_argument('--history', choices=['on', 'off'], default='on', help='A1 only; A2 always measures both')
     p.add_argument('--sweeps', type=int, default=100)
@@ -60,22 +62,30 @@ def main():
     p.add_argument('--repeats', type=int, default=10)
     p.add_argument('--executable', type=Path, default=Path('executable/pbit_execution_benchmark'))
     p.add_argument('--launch', choices=['normal', 'graph'], default='normal')
-    p.add_argument('--threads-per-spin', type=int, choices=[0, 1, 32, 64, 128, 256, 512, 1024], default=1,
-                   help='0 searches whole-warp group widths with --auto-threads')
+    p.add_argument('--threads-per-spin', type=int, choices=[0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024], default=1,
+                   help='0 searches group widths with --auto-threads (whole warps for dense)')
+    p.add_argument('--layout', choices=['dense', 'csr', 'ell', 'ellpack'],
+                   help='Coupling layout (default: dense)')
     p.add_argument('--cache', choices=['default', 'ldg', 'cg'], default='default')
     p.add_argument('--rngs', nargs='+', choices=['xorwow', 'philox', 'mrg32k3a'], default=['xorwow', 'philox', 'mrg32k3a'])
     p.add_argument('--caches', nargs='+', choices=['default', 'ldg', 'cg'], default=['default', 'ldg', 'cg'])
     p.add_argument('--validation', type=Path, help='Optional external validation manifest')
     p.add_argument('--csv', type=Path, required=True)
     args = p.parse_args()
+    layout = 'ell' if args.layout == 'ellpack' else args.layout
+    whole_warps_only = layout in (None, 'dense')
     if args.auto_threads and args.experiment != 'A1':
         p.error('--auto-threads requires --experiment A1')
+    if args.selection and not args.auto_threads:
+        p.error('--selection requires --auto-threads')
     if args.threads_per_spin == 0 and not args.auto_threads:
         p.error('--threads-per-spin 0 requires --auto-threads')
     if args.threads_per_spin > 32 and args.experiment != 'A1':
         p.error('Multiple warps per spin require --experiment A1 and a wave benchmark executable')
     candidate_threads = [None] if args.auto_threads else list(dict.fromkeys(args.threads))
-    extra_config = ['waves_per_sweep'] if args.auto_threads else []
+    extra_config = ['waves_per_sweep', 'selection', 'predicted_sweep_us'] if args.auto_threads else []
+    if layout is not None:
+        extra_config.append('layout')
     schedule = args.csv.parent / 'skip_experiments.json'
     if schedule.exists() and args.experiment in json.loads(schedule.read_text()):
         print(f'Skipped {args.experiment}: excluded from the suite schedule', flush=True)
@@ -132,7 +142,11 @@ def main():
                            '--rng-threads', str(args.rng_threads), '--coloring', args.coloring,
                            '--history', history, '--beta', str(args.beta), '--seed', str(args.seed),
                            '--launch', launch, '--threads-per-spin', str(mapping), '--cache', cache]
-                    if mapping == 0:
+                    if layout is not None:
+                        cmd.extend(['--layout', layout])
+                    if args.selection:
+                        cmd.extend(['--selection', args.selection])
+                    if mapping == 0 and whole_warps_only:
                         cmd.extend(['--whole-warps-only', 'on'])
                     if threads is not None:
                         cmd.extend(['--threads', str(threads)])
@@ -140,6 +154,10 @@ def main():
                     if result.returncode:
                         raise RuntimeError(f"Benchmark failed ({result.returncode}): {result.stderr}\n{result.stdout}")
                     metrics = json.loads(result.stdout)
+                    if layout is not None:
+                        if metrics.get('layout') != layout:
+                            raise ValueError(f'{binary} did not report the requested layout {layout}')
+                        config['layout'] = layout
                     if metrics['simulation_ms'] <= 0 or any(not np.isfinite(metrics[k]) or metrics[k] < 0 for k in METRICS):
                         raise ValueError(f'Invalid timing: {metrics}')
                     config.update(num_pbits=metrics['num_pbits'], num_colors=metrics['num_colors'],
@@ -149,14 +167,20 @@ def main():
                         raise ValueError('Multiple warps per spin require the wave benchmark executable')
                     if args.auto_threads:
                         selected = (metrics['block_size'], metrics['threads_per_spin'], metrics['waves_per_sweep'])
-                        valid_mapping = selected[1] == mapping if mapping else selected[1] >= 32 and selected[1] % 32 == 0
+                        valid_mapping = selected[1] == mapping if mapping else selected[1] > 0
+                        if not mapping and whole_warps_only:
+                            valid_mapping = selected[1] >= 32 and selected[1] % 32 == 0
                         if not valid_mapping or (index and selected != previous_selection):
                             raise ValueError(f'Unexpected automatic launch selection: {selected}')
                         previous_selection = selected
+                        selection = metrics.get('selection', 'waves')
+                        if args.selection and selection != args.selection:
+                            raise ValueError(f'{binary} did not report the requested selection {args.selection}')
                         config.update(threads_per_block=selected[0], threads_per_spin=selected[1],
-                                      waves_per_sweep=selected[2])
+                                      waves_per_sweep=selected[2], selection=selection,
+                                      predicted_sweep_us=metrics.get('predicted_sweep_us', ''))
                     passed = ''
-                    if validation:
+                    if validation and layout in (None, 'dense'):
                         entry = validation['experiments'][args.experiment]
                         if entry['passed'] and validation['binaries'].get(binary.name) == file_hash(binary):
                             passed = True
@@ -171,7 +195,7 @@ def main():
                 for metric in METRICS:
                     values = [r[metric] for r in rows]
                     sw.writerow(dict(config, runs=len(rows), metric=metric, mean=statistics.mean(values), median=statistics.median(values),
-                                     std=statistics.stdev(values) if len(values) > 1 else 0, min=min(values), max=max(values), correctness_passed=all(r['correctness_passed'] is True for r in rows) if validation else ''))
+                                     std=statistics.stdev(values) if len(values) > 1 else 0, min=min(values), max=max(values), correctness_passed=all(r['correctness_passed'] is True for r in rows) if validation and layout in (None, 'dense') else ''))
                 agg.flush()
     print(f'Raw: {args.csv}\nAggregated: {summary}')
 
